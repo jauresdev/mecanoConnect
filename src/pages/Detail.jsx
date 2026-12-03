@@ -314,7 +314,18 @@ export default function Detail({ r, session }) {
         <div className="card">
           <h3>Contacter {r.n}</h3>
           <div className="acts">
-            <a className="btn p" href="#devis">Demander un devis</a>
+            <a
+              className="btn p"
+              href="#devis"
+              onClick={() =>
+                window.sessionStorage.setItem(
+                  "mecanoconnect.selectedShopId",
+                  String(r.apiId ?? r.id)
+                )
+              }
+            >
+              Demander un devis
+            </a>
             {phone && <a className="btn" href={`tel:${phone}`}>Appeler {r.phone}</a>}
             {whatsapp && <a className="btn" href={`https://wa.me/${whatsapp}`} target="_blank" rel="noreferrer">Écrire sur WhatsApp</a>}
           </div>

@@ -18,6 +18,7 @@ from rest_framework import (
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
 
+from apps.accounts.activity import record_platform_activity
 from apps.accounts.models import User
 
 from .models import (
@@ -136,13 +137,29 @@ class RepairShopViewSet(viewsets.ModelViewSet):
                 )
             )
             if owner_access:
-                queryset = queryset.filter(
-                    Q(publication_status=RepairShop.PublicationStatus.APPROVED)
-                    | Q(owner_id=self.request.user.id)
+                owner_only_action = self.action in {
+                    "update",
+                    "partial_update",
+                    "destroy",
+                    "submit",
+                } or (
+                    self.action == "photos"
+                    and self.request.method not in permissions.SAFE_METHODS
                 )
+                if owner_only_action:
+                    queryset = queryset.filter(owner_id=self.request.user.id)
+                else:
+                    queryset = queryset.filter(
+                        Q(
+                            publication_status=RepairShop.PublicationStatus.APPROVED,
+                            owner__mechanic_approved=True,
+                        )
+                        | Q(owner_id=self.request.user.id)
+                    )
             else:
                 queryset = queryset.filter(
-                    publication_status=RepairShop.PublicationStatus.APPROVED
+                    publication_status=RepairShop.PublicationStatus.APPROVED,
+                    owner__mechanic_approved=True,
                 )
         queryset = queryset.select_related("owner", "publication_reviewed_by")
         queryset = queryset.prefetch_related("services", "vehicle_types", "gallery")
@@ -186,7 +203,14 @@ class RepairShopViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         if self.request.user.role != User.Role.MECHANIC and not self.request.user.is_staff:
             raise PermissionDenied("Un compte réparateur est requis pour créer un atelier.")
-        serializer.save(owner=self.request.user)
+        shop = serializer.save(owner=self.request.user)
+        record_platform_activity(
+            self.request.user,
+            "repair_shop_created",
+            f"L’atelier « {shop.name} » a été créé.",
+            "Atelier",
+            shop.pk,
+        )
 
     def perform_update(self, serializer):
         if (
@@ -195,14 +219,31 @@ class RepairShopViewSet(viewsets.ModelViewSet):
         ):
             raise PermissionDenied("Vous ne pouvez modifier que vos propres ateliers.")
         if self.request.user.is_staff:
-            serializer.save()
+            shop = serializer.save()
         else:
-            serializer.save(
-                publication_status=RepairShop.PublicationStatus.DRAFT,
-                publication_review_note="",
-                publication_reviewed_at=None,
-                publication_reviewed_by=None,
-            )
+            if (
+                self.request.user.mechanic_approved
+                and serializer.instance.publication_status
+                == RepairShop.PublicationStatus.APPROVED
+            ):
+                shop = serializer.save(
+                    publication_status=RepairShop.PublicationStatus.APPROVED,
+                    publication_review_note="",
+                )
+            else:
+                shop = serializer.save(
+                    publication_status=RepairShop.PublicationStatus.DRAFT,
+                    publication_review_note="",
+                    publication_reviewed_at=None,
+                    publication_reviewed_by=None,
+                )
+        record_platform_activity(
+            self.request.user,
+            "repair_shop_updated",
+            f"L’atelier « {shop.name} » a été modifié.",
+            "Atelier",
+            shop.pk,
+        )
 
     @decorators.action(detail=True, methods=["post"])
     def submit(self, request, pk=None):
@@ -241,10 +282,19 @@ class RepairShopViewSet(viewsets.ModelViewSet):
                 {"details": "Complétez avant l’envoi : " + ", ".join(missing) + "."}
             )
 
-        shop.publication_status = RepairShop.PublicationStatus.PENDING
+        automatically_publish = request.user.mechanic_approved
+        shop.publication_status = (
+            RepairShop.PublicationStatus.APPROVED
+            if automatically_publish
+            else RepairShop.PublicationStatus.PENDING
+        )
         shop.publication_review_note = ""
-        shop.publication_reviewed_at = None
-        shop.publication_reviewed_by = None
+        shop.publication_reviewed_at = (
+            timezone.now() if automatically_publish else None
+        )
+        shop.publication_reviewed_by = (
+            request.user.mechanic_approved_by if automatically_publish else None
+        )
         shop.save(
             update_fields=(
                 "publication_status",
@@ -253,6 +303,27 @@ class RepairShopViewSet(viewsets.ModelViewSet):
                 "publication_reviewed_by",
                 "updated_at",
             )
+        )
+        if automatically_publish:
+            Notification.objects.create(
+                recipient=request.user,
+                event="repair_shop_approved",
+                message=f"Votre atelier « {shop.name} » est publié automatiquement.",
+            )
+        record_platform_activity(
+            request.user,
+            (
+                "repair_shop_auto_published"
+                if automatically_publish
+                else "repair_shop_submitted"
+            ),
+            (
+                f"L’atelier « {shop.name} » a été publié automatiquement."
+                if automatically_publish
+                else f"L’atelier « {shop.name} » a été soumis en attente de validation du compte."
+            ),
+            "Atelier",
+            shop.pk,
         )
         return response.Response(
             RepairShopSerializer(

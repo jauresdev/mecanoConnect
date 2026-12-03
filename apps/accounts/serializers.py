@@ -3,6 +3,7 @@ from django.contrib.auth.password_validation import validate_password
 from rest_framework import serializers
 
 from config.file_validation import validate_image_upload
+from .activity import record_platform_activity
 from .models import ProfessionalVerification, VerificationDocument
 
 
@@ -27,8 +28,16 @@ class RegistrationSerializer(serializers.ModelSerializer):
             "phone",
             "role",
             "vehicle_scope",
+            "mechanic_approved",
+            "mechanic_approved_at",
+            "mechanic_documents_due_at",
         )
-        read_only_fields = ("id",)
+        read_only_fields = (
+            "id",
+            "mechanic_approved",
+            "mechanic_approved_at",
+            "mechanic_documents_due_at",
+        )
 
     def validate_password(self, value):
         validate_password(value)
@@ -52,6 +61,13 @@ class RegistrationSerializer(serializers.ModelSerializer):
         user.set_password(password)
         user.full_clean()
         user.save()
+        record_platform_activity(
+            user,
+            "account_registered",
+            f"Nouveau compte {user.get_role_display().lower()} créé.",
+            "Compte",
+            user.pk,
+        )
         return user
 
 
@@ -73,8 +89,20 @@ class UserSerializer(serializers.ModelSerializer):
             "role",
             "vehicle_scope",
             "profile_photo",
+            "mechanic_approved",
+            "mechanic_approved_at",
+            "mechanic_documents_due_at",
         )
-        read_only_fields = ("id", "username", "email", "role", "vehicle_scope")
+        read_only_fields = (
+            "id",
+            "username",
+            "email",
+            "role",
+            "vehicle_scope",
+            "mechanic_approved",
+            "mechanic_approved_at",
+            "mechanic_documents_due_at",
+        )
 
 
 class VerificationDocumentSerializer(serializers.ModelSerializer):

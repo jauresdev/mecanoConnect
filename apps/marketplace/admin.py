@@ -3,6 +3,8 @@ from django.contrib import admin
 from django.db import transaction
 from django.utils import timezone
 
+from apps.accounts.activity import record_platform_activity
+
 from .models import (
     Appointment,
     CustomerVehicle,
@@ -96,6 +98,16 @@ class RepairShopAdmin(admin.ModelAdmin):
                     event=notification[0],
                     message=notification[1],
                 )
+            record_platform_activity(
+                request.user,
+                "repair_shop_admin_status_changed",
+                (
+                    f"Le statut de l’atelier « {obj.name} » est devenu "
+                    f"« {obj.get_publication_status_display()} »."
+                ),
+                "Atelier",
+                obj.pk,
+            )
 
 
 @admin.register(QuoteRequest)
@@ -249,11 +261,29 @@ class ReviewAdmin(admin.ModelAdmin):
 
     @admin.action(description="Approuver les avis sélectionnés")
     def approve_reviews(self, request, queryset):
+        review_ids = list(queryset.values_list("pk", flat=True))
         queryset.update(is_approved=True)
+        for review_id in review_ids:
+            record_platform_activity(
+                request.user,
+                "review_approved",
+                f"L’avis #{review_id} a été approuvé.",
+                "Avis client",
+                review_id,
+            )
 
     @admin.action(description="Masquer les avis sélectionnés")
     def hide_reviews(self, request, queryset):
+        review_ids = list(queryset.values_list("pk", flat=True))
         queryset.update(is_approved=False)
+        for review_id in review_ids:
+            record_platform_activity(
+                request.user,
+                "review_hidden",
+                f"L’avis #{review_id} a été masqué.",
+                "Avis client",
+                review_id,
+            )
 
 
 admin.site.register(Service)

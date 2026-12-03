@@ -1,5 +1,6 @@
 from io import BytesIO
 import tempfile
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib import admin
@@ -8,10 +9,13 @@ from django.contrib.auth.models import Permission
 from django.core.files.storage import FileSystemStorage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import RequestFactory
+from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APITestCase
 
 from apps.marketplace.models import Notification, RepairShop
+from .activity import record_platform_activity
+from .services import approve_mechanic_account
 from .admin import (
     CustomUserAdmin,
     ProfessionalVerificationAdmin,
@@ -20,6 +24,7 @@ from .admin import (
 from .models import (
     ProfessionalVerification,
     PrivateDocumentStorage,
+    PlatformActivity,
     VerificationDecision,
     VerificationDocument,
 )
@@ -86,12 +91,14 @@ class AccountApiTests(APITestCase):
                         "password": "MechanicPass123!secure",
                         "role": "mechanic",
                         "vehicle_scope": scope,
+                        "mechanic_approved": True,
                     },
                     format="json",
                 )
 
                 self.assertEqual(response.status_code, 201, response.data)
                 self.assertEqual(response.data["vehicle_scope"], scope)
+                self.assertFalse(response.data["mechanic_approved"])
 
 
 class ProfessionalVerificationApiTests(APITestCase):
@@ -102,6 +109,7 @@ class ProfessionalVerificationApiTests(APITestCase):
             password="MechanicPass123!secure",
             role=User.Role.MECHANIC,
             vehicle_scope=User.VehicleScope.BOTH,
+            mechanic_approved=True,
         )
         self.customer = User.objects.create_user(
             username="verification-customer",
@@ -175,6 +183,7 @@ class ProfessionalVerificationApiTests(APITestCase):
                 "phone": "+22961000000",
                 "role": "customer",
                 "vehicle_scope": "auto",
+                "mechanic_approved": False,
             },
             format="json",
         )
@@ -186,6 +195,7 @@ class ProfessionalVerificationApiTests(APITestCase):
         self.assertEqual(self.mechanic.phone, "+22961000000")
         self.assertEqual(self.mechanic.role, User.Role.MECHANIC)
         self.assertEqual(self.mechanic.vehicle_scope, User.VehicleScope.BOTH)
+        self.assertTrue(self.mechanic.mechanic_approved)
 
     def test_mechanic_can_upload_a_valid_profile_photo(self):
         image_buffer = BytesIO()
@@ -268,6 +278,68 @@ class ProfessionalVerificationApiTests(APITestCase):
         )
         duplicate = self.submit_documents()
         self.assertEqual(duplicate.status_code, 400)
+
+    def test_mechanic_can_request_verification_without_documents(self):
+        self.client.force_authenticate(user=self.mechanic)
+
+        response = self.client.post(
+            "/api/auth/verification/",
+            {},
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["status"], ProfessionalVerification.Status.PENDING)
+        self.assertEqual(response.data["documents"], [])
+        self.assertFalse(
+            VerificationDocument.objects.filter(
+                verification__user=self.mechanic
+            ).exists()
+        )
+
+    def test_mechanic_can_submit_only_an_optional_document(self):
+        self.client.force_authenticate(user=self.mechanic)
+
+        response = self.client.post(
+            "/api/auth/verification/",
+            {"identity_document": self.make_pdf("identity.pdf")},
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["status"], ProfessionalVerification.Status.PENDING)
+        self.assertEqual(len(response.data["documents"]), 1)
+        self.assertEqual(
+            response.data["documents"][0]["document_type"],
+            VerificationDocument.DocumentType.IDENTITY,
+        )
+
+    def test_mechanic_can_add_documents_to_a_pending_request_later(self):
+        self.client.force_authenticate(user=self.mechanic)
+        initial = self.client.post(
+            "/api/auth/verification/",
+            {},
+            format="multipart",
+        )
+        self.assertEqual(initial.status_code, 201, initial.data)
+        self.assertEqual(initial.data["documents"], [])
+
+        updated = self.client.post(
+            "/api/auth/verification/",
+            {"business_document": self.make_pdf("activity.pdf")},
+            format="multipart",
+        )
+
+        self.assertEqual(updated.status_code, 200, updated.data)
+        self.assertEqual(updated.data["id"], initial.data["id"])
+        self.assertEqual(len(updated.data["documents"]), 1)
+        self.assertIsNone(updated.data["mechanic_documents_due_at"])
+        self.assertTrue(
+            PlatformActivity.objects.filter(
+                action="documents_submitted",
+                target_id=str(initial.data["id"]),
+            ).exists()
+        )
 
     def test_non_mechanic_cannot_submit_verification(self):
         self.client.force_authenticate(user=self.customer)
@@ -467,25 +539,12 @@ class AdminDashboardTests(APITestCase):
         response = self.client.get("/admin/accounts/user/")
 
         self.assertEqual(response.status_code, 200)
-        for label in (
-            "Comptes utilisateurs",
-            "Vérifications professionnelles",
-            "Ateliers",
-            "Demandes d’intervention",
-            "Devis",
-            "Signalements",
-            "Rendez-vous",
-            "Avis clients",
-        ):
+        for label in ("Comptes mécaniciens", "Journal d’activité"):
             self.assertContains(response, label)
-        for hidden_label in (
-            "Professional verifications",
-            "Quote events",
-            "Authentification et autorisation",
-        ):
+        for hidden_label in ("Ateliers", "Vérifications professionnelles", "Signalements"):
             self.assertNotContains(response, hidden_label)
 
-    def test_staff_dashboard_shows_moderation_queues(self):
+    def test_staff_dashboard_shows_mechanic_approvals_and_activity(self):
         staff = User.objects.create_user(
             username="dashboard-staff",
             email="dashboard-staff@example.com",
@@ -499,30 +558,124 @@ class AdminDashboardTests(APITestCase):
             password="MechanicPass123!secure",
             role=User.Role.MECHANIC,
         )
-        ProfessionalVerification.objects.create(
-            user=mechanic,
-            status=ProfessionalVerification.Status.PENDING,
+        overdue_mechanic = User.objects.create_user(
+            username="overdue-mechanic",
+            email="overdue-mechanic@example.com",
+            password="MechanicPass123!secure",
+            role=User.Role.MECHANIC,
+            mechanic_approved=True,
+            mechanic_approved_at=timezone.now() - timedelta(days=100),
+            mechanic_documents_due_at=timezone.now() - timedelta(days=10),
         )
-        RepairShop.objects.create(
-            owner=mechanic,
-            name="Atelier en attente",
-            business_type=RepairShop.BusinessType.GARAGE,
-            city="Parakou",
-            district="Banikanni",
-            phone="+22960000000",
-            publication_status=RepairShop.PublicationStatus.PENDING,
+        record_platform_activity(
+            mechanic,
+            "repair_shop_created",
+            "L’atelier « Atelier en préparation » a été créé.",
+            "Atelier",
+            "1",
         )
 
         self.client.force_login(staff)
         response = self.client.get("/admin/")
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.context["pending_verifications"], 1)
-        self.assertEqual(response.context["shops_pending_review"], 1)
-        self.assertContains(response, "CENTRE DE PILOTAGE")
-        self.assertContains(response, "status__exact=pending")
+        self.assertEqual(response.context["mechanics_pending"], 1)
+        self.assertEqual(response.context["documents_overdue"], 1)
+        self.assertContains(response, "Comptes mécaniciens à valider")
+        self.assertContains(response, "documents_deadline=overdue")
         self.assertContains(response, "dashboard-mechanic")
-        self.assertContains(response, "Atelier en attente")
+        self.assertContains(response, "Justificatifs en retard")
+        self.assertContains(response, "Atelier en préparation")
+        self.assertContains(response, overdue_mechanic.username)
+
+    def test_admin_action_validates_account_and_publishes_pending_workshop(self):
+        staff = User.objects.create_user(
+            username="approval-staff",
+            email="approval-staff@example.com",
+            password="StaffPass123!secure",
+            is_staff=True,
+        )
+        mechanic = User.objects.create_user(
+            username="approval-mechanic",
+            email="approval-mechanic@example.com",
+            password="MechanicPass123!secure",
+            role=User.Role.MECHANIC,
+        )
+        shop = RepairShop.objects.create(
+            owner=mechanic,
+            name="Atelier validé automatiquement",
+            business_type=RepairShop.BusinessType.GARAGE,
+            city="Parakou",
+            district="Banikanni",
+            phone="+22960000000",
+            publication_status=RepairShop.PublicationStatus.PENDING,
+        )
+        request = RequestFactory().post("/admin/accounts/user/")
+        request.user = staff
+        model_admin = CustomUserAdmin(User, admin.site)
+
+        with patch.object(model_admin, "message_user"):
+            model_admin.approve_selected_mechanics(
+                request,
+                User.objects.filter(pk=mechanic.pk),
+            )
+
+        mechanic.refresh_from_db()
+        shop.refresh_from_db()
+        self.assertTrue(mechanic.mechanic_approved)
+        self.assertEqual(mechanic.mechanic_approved_by, staff)
+        self.assertAlmostEqual(
+            (mechanic.mechanic_documents_due_at - mechanic.mechanic_approved_at).total_seconds(),
+            90 * 24 * 60 * 60,
+            delta=1,
+        )
+        self.assertEqual(shop.publication_status, RepairShop.PublicationStatus.APPROVED)
+        self.assertEqual(shop.publication_reviewed_by, staff)
+        self.assertTrue(
+            PlatformActivity.objects.filter(
+                action="mechanic_account_approved",
+                target_id=str(mechanic.pk),
+            ).exists()
+        )
+        self.assertTrue(
+            PlatformActivity.objects.filter(
+                action="repair_shop_auto_published",
+                target_id=str(shop.pk),
+            ).exists()
+        )
+        self.assertTrue(
+            Notification.objects.filter(
+                recipient=mechanic,
+                event="mechanic_account_approved",
+            ).exists()
+        )
+
+    def test_activity_log_is_available_and_read_only(self):
+        staff = User.objects.create_user(
+            username="activity-staff",
+            email="activity-staff@example.com",
+            password="StaffPass123!secure",
+            is_staff=True,
+            is_superuser=True,
+        )
+        PlatformActivity.objects.create(
+            actor=staff,
+            action="repair_shop_created",
+            summary="Atelier de test créé.",
+            target_type="Atelier",
+            target_id="27",
+        )
+        self.client.force_login(staff)
+
+        response = self.client.get("/admin/accounts/platformactivity/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Comptes et activité")
+        self.assertContains(response, "Journal d’activité")
+        self.assertContains(response, "Atelier créé")
+        self.assertContains(response, "Atelier de test créé.")
+        self.assertNotContains(response, "Platform activitys")
+        self.assertNotContains(response, "/admin/accounts/platformactivity/add/")
 
     def test_admin_login_uses_the_mecanoconnect_admin_brand(self):
         response = self.client.get("/admin/login/")

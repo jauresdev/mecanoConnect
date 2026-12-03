@@ -6,10 +6,10 @@
   <div class="mc-admin-dashboard">
     <section class="mc-admin-hero">
       <div>
-        <p class="mc-eyebrow">CENTRE DE PILOTAGE</p>
+        <p class="mc-eyebrow">ADMINISTRATION</p>
         <h1>Bonjour {{ request.user.first_name|default:request.user.username }}</h1>
         <p class="mc-admin-hero-copy">
-          Voici les activités et les demandes de modération de MécanoConnect.
+          Valide les comptes mécaniciens et consulte les actions importantes de la plateforme.
         </p>
       </div>
       <div class="mc-admin-date">
@@ -22,11 +22,10 @@
       <div class="mc-section-heading">
         <div>
           <p class="mc-eyebrow">EN UN COUP D’ŒIL</p>
-          <h2 id="mc-overview-title">Vue d’ensemble</h2>
+          <h2 id="mc-overview-title">Suivi des comptes</h2>
         </div>
         <a class="mc-refresh-link" href="{% url 'admin:index' %}">Actualiser <span aria-hidden="true">↻</span></a>
       </div>
-
       <div class="mc-metrics-grid">
         {% for metric in admin_metrics %}
           <a class="mc-metric-card mc-tone-{{ metric.tone }}" href="{{ metric.url }}">
@@ -39,101 +38,103 @@
             <span class="mc-metric-arrow" aria-hidden="true">↗</span>
           </a>
         {% empty %}
-          <p class="mc-empty-state">
-            Aucun accès de consultation n’est attribué à ce compte. Demande à un
-            superutilisateur de configurer ses permissions.
-          </p>
+          <p class="mc-empty-state">Aucun accès de consultation n’est attribué à ce compte.</p>
         {% endfor %}
       </div>
     </section>
 
-    <div class="mc-admin-columns">
-      {% if can_view_verifications %}
-        <section class="mc-admin-panel" aria-labelledby="mc-verifications-title">
+    {% if can_view_mechanics %}
+      <div class="mc-admin-columns">
+        <section class="mc-admin-panel" aria-labelledby="mc-mechanics-title">
           <div class="mc-panel-heading">
             <div>
-              <p class="mc-eyebrow">CONTRÔLE DES PROFILS</p>
-              <h2 id="mc-verifications-title">Vérifications professionnelles</h2>
+              <p class="mc-eyebrow">VALIDATION</p>
+              <h2 id="mc-mechanics-title">Comptes mécaniciens à valider</h2>
             </div>
-            <a href="{% url 'admin:accounts_professionalverification_changelist' %}">Tout voir <span aria-hidden="true">→</span></a>
+            <a href="{% url 'admin:accounts_user_changelist' %}?mechanic_approved__exact=0">Tout voir <span aria-hidden="true">→</span></a>
           </div>
           <div class="mc-work-list">
-            {% for item in verification_items %}
+            {% for item in mechanic_items %}
               <a class="mc-work-item" href="{{ item.url }}">
                 <span class="mc-work-icon mc-work-icon-gold" aria-hidden="true">✓</span>
                 <span class="mc-work-copy">
                   <strong>{{ item.title }}</strong>
-                  <small>Soumise le {{ item.date|date:"j F Y à H:i" }}</small>
+                  <small>{{ item.detail }} · Inscrit le {{ item.date|date:"j F Y" }}</small>
                 </span>
-                <span class="mc-status-pill">{{ item.status }}</span>
+                <span class="mc-status-pill">À valider</span>
               </a>
             {% empty %}
               <div class="mc-empty-state">
                 <span class="mc-empty-check" aria-hidden="true">✓</span>
-                <strong>Aucune vérification à traiter</strong>
-                <span>Les nouveaux dossiers apparaîtront ici.</span>
+                <strong>Aucun compte en attente</strong>
+                <span>Les nouvelles inscriptions apparaîtront ici.</span>
               </div>
             {% endfor %}
           </div>
         </section>
-      {% endif %}
 
-      {% if can_view_shops %}
-        <section class="mc-admin-panel" aria-labelledby="mc-shops-title">
+        <section class="mc-admin-panel" aria-labelledby="mc-deadline-title">
           <div class="mc-panel-heading">
             <div>
-              <p class="mc-eyebrow">PUBLICATION</p>
-              <h2 id="mc-shops-title">Ateliers à examiner</h2>
+              <p class="mc-eyebrow">DÉLAI DE 90 JOURS</p>
+              <h2 id="mc-deadline-title">Justificatifs à examiner</h2>
             </div>
-            <a href="{% url 'admin:marketplace_repairshop_changelist' %}?publication_status__exact=pending">Tout voir <span aria-hidden="true">→</span></a>
+            <a href="{% url 'admin:accounts_user_changelist' %}?documents_deadline=overdue">Tout voir <span aria-hidden="true">→</span></a>
           </div>
           <div class="mc-work-list">
-            {% for item in shop_items %}
+            {% for item in overdue_items %}
               <a class="mc-work-item" href="{{ item.url }}">
-                <span class="mc-work-icon mc-work-icon-green" aria-hidden="true">⌂</span>
+                <span class="mc-work-icon mc-work-icon-green" aria-hidden="true">◷</span>
                 <span class="mc-work-copy">
                   <strong>{{ item.title }}</strong>
-                  <small>{{ item.detail }} · Modifié le {{ item.date|date:"j F Y à H:i" }}</small>
+                  <small>{{ item.detail }} · Échéance le {{ item.date|date:"j F Y" }}</small>
                 </span>
                 <span class="mc-status-pill">À examiner</span>
               </a>
             {% empty %}
               <div class="mc-empty-state">
                 <span class="mc-empty-check" aria-hidden="true">✓</span>
-                <strong>Aucun atelier en attente</strong>
-                <span>Les fiches soumises apparaîtront ici.</span>
+                <strong>Aucun justificatif en retard</strong>
+                <span>Les retards sont signalés ici sans suspension automatique.</span>
               </div>
             {% endfor %}
           </div>
         </section>
-      {% endif %}
-    </div>
+      </div>
+    {% endif %}
 
-    <section class="mc-admin-section mc-quick-section" aria-labelledby="mc-quick-title">
-      <div class="mc-section-heading">
-        <div>
-          <p class="mc-eyebrow">GESTION</p>
-          <h2 id="mc-quick-title">Accès rapides</h2>
+    {% if can_view_activity %}
+      <section class="mc-admin-panel" aria-labelledby="mc-activity-title">
+        <div class="mc-panel-heading">
+          <div>
+            <p class="mc-eyebrow">HISTORIQUE</p>
+            <h2 id="mc-activity-title">Activité récente</h2>
+          </div>
+          <a href="{% url 'admin:accounts_platformactivity_changelist' %}">Tout voir <span aria-hidden="true">→</span></a>
         </div>
-      </div>
-      <div class="mc-quick-grid">
-        {% for item in quick_links %}
-          <a class="mc-quick-link" href="{{ item.url }}">
-            <span class="mc-quick-link-copy">
-              <strong>{{ item.title }}</strong>
-              <small>{{ item.detail }}</small>
-            </span>
-            <span aria-hidden="true">↗</span>
-          </a>
-        {% empty %}
-          <p class="mc-empty-state">Aucun accès de gestion n’est disponible pour ce compte.</p>
-        {% endfor %}
-      </div>
-    </section>
+        <div class="mc-work-list">
+          {% for item in activity_items %}
+            <a class="mc-work-item" href="{{ item.url }}">
+              <span class="mc-work-icon mc-work-icon-green" aria-hidden="true">•</span>
+              <span class="mc-work-copy">
+                <strong>{{ item.action }}</strong>
+                <small>{{ item.summary }} · {{ item.actor }}</small>
+              </span>
+              <span class="mc-status-pill">{{ item.date|date:"j F Y à H:i" }}</span>
+            </a>
+          {% empty %}
+            <div class="mc-empty-state">
+              <strong>Aucune action enregistrée pour le moment.</strong>
+              <span>Les inscriptions, validations, publications et demandes apparaîtront ici.</span>
+            </div>
+          {% endfor %}
+        </div>
+      </section>
+    {% endif %}
 
     <footer class="mc-admin-footer">
       <span class="mc-admin-mark" aria-hidden="true">MC</span>
-      <span>MécanoConnect · Administration de la plateforme</span>
+      <span>MécanoConnect · Comptes mécaniciens et journal d’activité</span>
     </footer>
   </div>
 {% endblock %}

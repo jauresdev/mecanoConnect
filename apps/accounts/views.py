@@ -14,6 +14,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView
 
 from config.file_validation import validate_verification_document
 
+from .activity import record_platform_activity
 from .models import (
     ProfessionalVerification,
     VerificationDecision,
@@ -62,8 +63,12 @@ class ProfessionalVerificationView(APIView):
             .first()
         )
         if verification is None:
-            return Response({"status": ProfessionalVerification.Status.NOT_SUBMITTED})
-        return Response(ProfessionalVerificationSerializer(verification).data)
+            data = {"status": ProfessionalVerification.Status.NOT_SUBMITTED}
+        else:
+            data = dict(ProfessionalVerificationSerializer(verification).data)
+        data["mechanic_approved"] = mechanic.mechanic_approved
+        data["mechanic_documents_due_at"] = mechanic.mechanic_documents_due_at
+        return Response(data)
 
     @transaction.atomic
     def post(self, request):
@@ -71,23 +76,16 @@ class ProfessionalVerificationView(APIView):
         # Lock the user row so two simultaneous submissions cannot both pass the check.
         User.objects.select_for_update().get(pk=mechanic.pk)
         latest = ProfessionalVerification.objects.filter(user=mechanic).first()
-        if latest and latest.status in {
-            ProfessionalVerification.Status.PENDING,
-            ProfessionalVerification.Status.IN_REVIEW,
-            ProfessionalVerification.Status.VERIFIED,
-        }:
-            raise ValidationError(
-                {"status": "Une demande de vérification est déjà en cours ou validée."}
-            )
+        uploads = []
+        for document_type, field_name in (
+            (VerificationDocument.DocumentType.IDENTITY, "identity_document"),
+            (VerificationDocument.DocumentType.BUSINESS, "business_document"),
+            (VerificationDocument.DocumentType.TRAINING, "training_document"),
+        ):
+            upload = request.FILES.get(field_name)
+            if upload is not None:
+                uploads.append((document_type, upload))
 
-        uploads = [
-            (VerificationDocument.DocumentType.IDENTITY, request.FILES.get("identity_document")),
-            (VerificationDocument.DocumentType.BUSINESS, request.FILES.get("business_document")),
-        ]
-        if request.FILES.get("training_document"):
-            uploads.append(
-                (VerificationDocument.DocumentType.TRAINING, request.FILES["training_document"])
-            )
         other_documents = request.FILES.getlist("other_documents")
         if len(other_documents) > 5:
             raise ValidationError(
@@ -95,16 +93,50 @@ class ProfessionalVerificationView(APIView):
             )
         uploads.extend((VerificationDocument.DocumentType.OTHER, upload) for upload in other_documents)
 
-        if not uploads[0][1] or not uploads[1][1]:
+        if latest and latest.status == ProfessionalVerification.Status.VERIFIED:
             raise ValidationError(
-                {
-                    "documents": (
-                        "Une pièce d’identité et un justificatif d’activité "
-                        "sont obligatoires."
-                    )
-                }
+                {"status": "Votre demande de vérification est déjà validée."}
             )
-        if sum(upload.size for _, upload in uploads) > 30 * 1024 * 1024:
+
+        can_append_documents = latest and latest.status in {
+            ProfessionalVerification.Status.PENDING,
+            ProfessionalVerification.Status.IN_REVIEW,
+        }
+        existing_documents = (
+            list(latest.documents.all()) if can_append_documents else []
+        )
+        existing_types = {
+            document.document_type
+            for document in existing_documents
+            if document.document_type != VerificationDocument.DocumentType.OTHER
+        }
+        incoming_types = {
+            document_type
+            for document_type, _ in uploads
+            if document_type != VerificationDocument.DocumentType.OTHER
+        }
+        if existing_types.intersection(incoming_types):
+            raise ValidationError(
+                {"documents": "Ce type de justificatif a déjà été transmis."}
+            )
+        existing_other_count = sum(
+            document.document_type == VerificationDocument.DocumentType.OTHER
+            for document in existing_documents
+        )
+        incoming_other_count = sum(
+            document_type == VerificationDocument.DocumentType.OTHER
+            for document_type, _ in uploads
+        )
+        if existing_other_count + incoming_other_count > 5:
+            raise ValidationError(
+                {"other_documents": "Vous pouvez joindre au maximum cinq documents annexes."}
+            )
+        if len(existing_documents) + len(uploads) > 8:
+            raise ValidationError(
+                {"documents": "Vous pouvez joindre au maximum huit justificatifs."}
+            )
+        existing_size = sum(document.file.size for document in existing_documents)
+        if existing_size + sum(upload.size for _, upload in uploads) > 30 * 1024 * 1024:
             raise ValidationError(
                 {"documents": "La taille totale des documents ne peut pas dépasser 30 Mo."}
             )
@@ -112,10 +144,25 @@ class ProfessionalVerificationView(APIView):
         for _, upload in uploads:
             validate_verification_document(upload)
 
-        verification = ProfessionalVerification.objects.create(
-            user=mechanic,
-            status=ProfessionalVerification.Status.PENDING,
-        )
+        if can_append_documents:
+            verification = latest
+            response_status = 200
+        else:
+            verification = ProfessionalVerification.objects.create(
+                user=mechanic,
+                status=ProfessionalVerification.Status.PENDING,
+            )
+            response_status = 201
+            VerificationDecision.objects.create(
+                verification=verification,
+                previous_status=(
+                    latest.status
+                    if latest
+                    else ProfessionalVerification.Status.NOT_SUBMITTED
+                ),
+                new_status=ProfessionalVerification.Status.PENDING,
+                actor=mechanic,
+            )
         for document_type, upload in uploads:
             original_filename = Path(upload.name.replace("\\", "/")).name[:255]
             VerificationDocument.objects.create(
@@ -124,15 +171,24 @@ class ProfessionalVerificationView(APIView):
                 file=upload,
                 original_filename=original_filename,
             )
-        VerificationDecision.objects.create(
-            verification=verification,
-            previous_status=ProfessionalVerification.Status.NOT_SUBMITTED,
-            new_status=ProfessionalVerification.Status.PENDING,
-            actor=mechanic,
-        )
+        if uploads or response_status == 201:
+            record_platform_activity(
+                mechanic,
+                "documents_submitted" if uploads else "verification_requested",
+                (
+                    "Un mécanicien a transmis des justificatifs professionnels."
+                    if uploads
+                    else "Un mécanicien a soumis une demande de vérification."
+                ),
+                "Dossier professionnel",
+                verification.pk,
+            )
+        data = dict(ProfessionalVerificationSerializer(verification).data)
+        data["mechanic_approved"] = mechanic.mechanic_approved
+        data["mechanic_documents_due_at"] = mechanic.mechanic_documents_due_at
         return Response(
-            ProfessionalVerificationSerializer(verification).data,
-            status=201,
+            data,
+            status=response_status,
         )
 
 

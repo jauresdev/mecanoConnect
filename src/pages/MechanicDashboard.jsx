@@ -58,14 +58,6 @@ const CATEGORY_LABELS = {
   other: "Autre problème",
 };
 
-const VERIFICATION_STATUS_LABELS = {
-  not_submitted: "Non soumis",
-  pending: "En attente",
-  in_review: "En cours de vérification",
-  verified: "Professionnel vérifié",
-  rejected: "Refusé",
-};
-
 const VERIFICATION_DOCUMENT_LABELS = {
   identity: "Pièce d’identité",
   training: "Formation ou diplôme",
@@ -78,6 +70,7 @@ const NOTIFICATION_EVENT_LABELS = {
   professional_verification_in_review: "Vérification en cours",
   professional_verification_verified: "Profil vérifié",
   professional_verification_rejected: "Vérification refusée",
+  mechanic_account_approved: "Compte mécanicien validé",
   repair_shop_approved: "Atelier publié",
   repair_shop_changes_requested: "Modifications demandées",
 };
@@ -122,6 +115,8 @@ export default function MechanicDashboard({
   const [vehicles, setVehicles] = useState([]);
   const [verification, setVerification] = useState({
     status: "not_submitted",
+    mechanic_approved: Boolean(user.mechanic_approved),
+    mechanic_documents_due_at: user.mechanic_documents_due_at || null,
   });
   const [verificationFiles, setVerificationFiles] = useState(
     EMPTY_VERIFICATION_FILES
@@ -267,12 +262,12 @@ export default function MechanicDashboard({
     setVerificationError("");
     setVerificationNotice("");
     if (
-      !verificationFiles.identity_document ||
-      !verificationFiles.business_document
+      !verificationFiles.identity_document &&
+      !verificationFiles.business_document &&
+      !verificationFiles.training_document &&
+      verificationFiles.other_documents.length === 0
     ) {
-      setVerificationError(
-        "Ajoutez une pièce d’identité et un justificatif d’activité."
-      );
+      setVerificationError("Sélectionnez au moins un justificatif à transmettre.");
       return;
     }
     if (verificationFiles.other_documents.length > 5) {
@@ -281,8 +276,12 @@ export default function MechanicDashboard({
     }
 
     const formData = new FormData();
-    formData.append("identity_document", verificationFiles.identity_document);
-    formData.append("business_document", verificationFiles.business_document);
+    if (verificationFiles.identity_document) {
+      formData.append("identity_document", verificationFiles.identity_document);
+    }
+    if (verificationFiles.business_document) {
+      formData.append("business_document", verificationFiles.business_document);
+    }
     if (verificationFiles.training_document) {
       formData.append("training_document", verificationFiles.training_document);
     }
@@ -299,7 +298,7 @@ export default function MechanicDashboard({
       setVerification(submitted);
       setVerificationFiles(EMPTY_VERIFICATION_FILES);
       setVerificationNotice(
-        "Vos justificatifs ont été transmis à l’administration pour vérification."
+        "Vos justificatifs ont été transmis de manière sécurisée. Aucun diplôme d’État n’est exigé."
       );
     } catch (requestError) {
       setVerificationError(requestError.message);
@@ -324,6 +323,14 @@ export default function MechanicDashboard({
     }
     setShop(updatedShop);
   };
+
+  const documentsDeadline = verification.mechanic_documents_due_at
+    ? new Date(verification.mechanic_documents_due_at)
+    : null;
+  const documentsAreOverdue =
+    documentsDeadline &&
+    documentsDeadline.getTime() < Date.now() &&
+    !verification.documents?.length;
 
   const updateOpeningHours = (day, value) => {
     setShop((currentShop) => {
@@ -814,6 +821,40 @@ export default function MechanicDashboard({
       {notice && <p className="form-success" role="status">{notice}</p>}
 
       <section className="dashboard-section">
+        <div className="sec">
+          <h2>Validation de mon compte</h2>
+          <span className={`shop-badge ${verification.mechanic_approved ? "status-approved" : "status-pending"}`}>
+            {verification.mechanic_approved ? "Compte validé" : "En attente"}
+          </span>
+        </div>
+        <div className="card">
+          {verification.mechanic_approved ? (
+            documentsAreOverdue ? (
+              <p className="form-error" role="status">
+                La date limite des justificatifs est dépassée. L’administration examinera votre situation sans suspendre automatiquement votre compte ni vos ateliers.
+              </p>
+            ) : verification.documents?.length ? (
+              <p className="mu">
+                Vos justificatifs ont été transmis. Vos ateliers complets restent publiés automatiquement; aucun diplôme d’État n’est exigé.
+              </p>
+            ) : (
+              <p className="mu">
+                Vos ateliers complets sont publiés automatiquement. Transmettez au moins un justificatif avant{" "}
+                {documentsDeadline
+                  ? documentsDeadline.toLocaleDateString("fr-FR")
+                  : "la date indiquée par l’administration"}
+                . Aucun diplôme d’État n’est exigé. En l’absence de justificatif à l’échéance, l’administration examinera votre situation sans suspension automatique.
+              </p>
+            )
+          ) : (
+            <p className="mu">
+              Vous pouvez compléter votre profil et préparer votre atelier. Il sera visible par les clients après validation de votre compte par l’administration.
+            </p>
+          )}
+        </div>
+      </section>
+
+      <section className="dashboard-section">
         <div className="sec"><h2>Mon profil professionnel</h2></div>
         <form className="card shop-form" onSubmit={saveProfile}>
           <div className="form-grid">
@@ -886,14 +927,18 @@ export default function MechanicDashboard({
 
       <section className="dashboard-section">
         <div className="sec">
-          <h2>Vérification professionnelle</h2>
+          <h2>Justificatifs professionnels</h2>
           <span className={`shop-badge verification-${verification.status}`}>
-            {VERIFICATION_STATUS_LABELS[verification.status] || verification.status}
+            {verification.documents?.length
+              ? "Documents transmis"
+              : verification.status === "rejected"
+                ? "Document à remplacer"
+                : "Aucun document transmis"}
           </span>
         </div>
         <div className="card">
           <p className="mu">
-            Les justificatifs sont stockés hors du répertoire public et consultables uniquement par les administrateurs autorisés.
+            Les justificatifs sont stockés hors du répertoire public. Ils ne sont consultables que par les administrateurs autorisés et ne conditionnent pas la validation initiale du compte.
           </p>
           {verification.rejection_reason && (
             <p className="form-error" role="alert">
@@ -909,16 +954,19 @@ export default function MechanicDashboard({
               ))}
             </ul>
           )}
-          {["not_submitted", "rejected"].includes(verification.status) ? (
+          {["not_submitted", "rejected", "pending", "in_review"].includes(verification.status) &&
+          (verification.documents?.length || 0) < 8 ? (
             <form className="shop-form" onSubmit={submitVerification}>
+              <p className="mu">
+                Vous pouvez transmettre vos pièces progressivement avant la date limite. Un diplôme d’État n’est pas obligatoire. Les ateliers soumis après validation de votre compte sont publiés automatiquement.
+              </p>
               <div className="form-grid">
                 <div>
-                  <label htmlFor="verification-identity">Pièce d’identité (obligatoire)</label>
+                  <label htmlFor="verification-identity">Pièce d’identité (facultatif)</label>
                   <input
                     id="verification-identity"
                     type="file"
                     accept=".pdf,.jpg,.jpeg,.png,.webp"
-                    required
                     onChange={(event) =>
                       setVerificationFiles({
                         ...verificationFiles,
@@ -928,12 +976,11 @@ export default function MechanicDashboard({
                   />
                 </div>
                 <div>
-                  <label htmlFor="verification-business">Justificatif d’activité (obligatoire)</label>
+                  <label htmlFor="verification-business">Justificatif d’activité (facultatif)</label>
                   <input
                     id="verification-business"
                     type="file"
                     accept=".pdf,.jpg,.jpeg,.png,.webp"
-                    required
                     onChange={(event) =>
                       setVerificationFiles({
                         ...verificationFiles,
@@ -973,7 +1020,7 @@ export default function MechanicDashboard({
                 </div>
               </div>
               <p className="mu sm">
-                PDF, JPG, PNG ou WebP. 10 Mo maximum par fichier et 30 Mo au total.
+                PDF, JPG, PNG ou WebP. 10 Mo maximum par fichier et 30 Mo au total. Vous pouvez ajouter des pièces plus tard.
               </p>
               {verificationError && (
                 <p className="form-error" role="alert">{verificationError}</p>
@@ -982,7 +1029,7 @@ export default function MechanicDashboard({
                 <p className="form-success" role="status">{verificationNotice}</p>
               )}
               <button className="btn p" type="submit" disabled={verificationSaving || busy}>
-                {verificationSaving ? "Envoi sécurisé…" : "Soumettre mes justificatifs"}
+                {verificationSaving ? "Envoi…" : "Transmettre mes justificatifs"}
               </button>
             </form>
           ) : (

@@ -11,6 +11,8 @@ import Quote from "./pages/Quote";
 import MechanicDashboard from "./pages/MechanicDashboard";
 import CustomerDashboard from "./pages/CustomerDashboard";
 
+const SELECTED_SHOP_KEY = "mecanoconnect.selectedShopId";
+
 export default function App() {
   const route = useRoute();
   const [q, setQuery] = useState(() => {
@@ -29,7 +31,9 @@ export default function App() {
     route === "resultats" || route === "fiche"
       ? selectedUniverse.vehicleSlug
       : "";
-  const [sel, setSel] = useState(null);
+  const [sel, setSel] = useState(
+    () => window.sessionStorage.getItem(SELECTED_SHOP_KEY)
+  );
   const [session, setSession] = useState(readSession);
   const [shops, setShops] = useState([]);
   const [services, setServices] = useState([]);
@@ -38,7 +42,9 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    if (!["accueil", "resultats", "fiche"].includes(route)) return undefined;
+    if (!["accueil", "resultats", "fiche", "devis"].includes(route)) {
+      return undefined;
+    }
     setDirectoryLoading(true);
     const shopsPath = directoryVehicle
       ? `/shops/?vehicle=${directoryVehicle}`
@@ -90,11 +96,23 @@ export default function App() {
           setShops(mappedShops);
           setServices(serviceList);
           setDirectoryError("");
-          setSel((current) =>
-            mappedShops.some((shop) => shop.id === current)
-              ? current
-              : mappedShops[0]?.id ?? null
+          const requestedShopId =
+            window.sessionStorage.getItem(SELECTED_SHOP_KEY);
+          const matchingShop = mappedShops.find(
+            (shop) => String(shop.id) === String(requestedShopId)
           );
+          const selectedShopId =
+            matchingShop?.id ??
+            (route === "devis" ? null : mappedShops[0]?.id ?? null);
+          setSel(selectedShopId);
+          if (selectedShopId === null && route !== "devis") {
+            window.sessionStorage.removeItem(SELECTED_SHOP_KEY);
+          } else if (selectedShopId !== null) {
+            window.sessionStorage.setItem(
+              SELECTED_SHOP_KEY,
+              String(selectedShopId)
+            );
+          }
         }
       })
       .catch((error) => {
@@ -122,8 +140,6 @@ export default function App() {
     else if (route === "devis" && !session?.access) {
       window.sessionStorage.setItem("mecanoconnect.returnTo", "devis");
       go("connexion");
-    } else if (route === "devis" && session.user?.role !== "customer") {
-      go("mecanicien");
     }
     else if (
       [
@@ -152,10 +168,11 @@ export default function App() {
 
   const pick = (id, stay) => {
     setSel(id);
+    window.sessionStorage.setItem(SELECTED_SHOP_KEY, String(id));
     if (!stay) go("fiche");
     else if (route === "accueil") go("resultats");
   };
-  const r = shops.find((shop) => shop.id === sel) || shops[0];
+  const r = shops.find((shop) => String(shop.id) === String(sel));
 
   return (
     <div className="w">
@@ -165,7 +182,27 @@ export default function App() {
       ) : route === "fiche" ? (
         r ? <Detail r={r} session={session} /> : <p className="card mu">Cet atelier n’est plus disponible.</p>
       ) : route === "devis" ? (
-        r ? <Quote r={r} q={q} user={session?.user} /> : <p className="card mu">Cet atelier n’est plus disponible.</p>
+        directoryLoading ? (
+          <p className="card mu" role="status">Chargement de l’atelier…</p>
+        ) : directoryError ? (
+          <p className="card form-error" role="alert">{directoryError}</p>
+        ) : r ? (
+          <Quote
+            r={r}
+            q={q}
+            user={session?.user}
+            onLogout={handleLogout}
+          />
+        ) : (
+          <div className="card mu">
+            <p>
+              {window.sessionStorage.getItem(SELECTED_SHOP_KEY)
+                ? "Cet atelier n’est plus disponible."
+                : "Choisissez un atelier avant de demander un devis."}
+            </p>
+            <a className="btn p" href="#resultats">Voir les ateliers</a>
+          </div>
+        )
       ) : [
         "connexion",
         "inscription",
@@ -183,6 +220,7 @@ export default function App() {
           onUserUpdate={handleUserUpdate}
           onPreviewShop={(id) => {
             setSel(id);
+            window.sessionStorage.setItem(SELECTED_SHOP_KEY, String(id));
             go("fiche");
           }}
         />

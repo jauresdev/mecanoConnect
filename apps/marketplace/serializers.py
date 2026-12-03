@@ -7,6 +7,8 @@ from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from apps.accounts.activity import record_platform_activity
+
 from .models import (
     Appointment,
     CustomerVehicle,
@@ -346,6 +348,13 @@ class ReviewSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         review = Review.objects.create(
             customer=self.context["request"].user, **validated_data
+        )
+        record_platform_activity(
+            review.customer,
+            "review_created",
+            f"Un avis a été déposé pour l’atelier « {review.shop.name} ».",
+            "Avis client",
+            review.pk,
         )
         return review
 

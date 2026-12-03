@@ -10,6 +10,8 @@ from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APITestCase
 
+from apps.accounts.services import approve_mechanic_account
+
 from .admin import RepairShopAdmin
 from .models import (
     Appointment,
@@ -40,6 +42,7 @@ class MarketplaceApiTests(APITestCase):
             email="mechanic@example.com",
             password="MechanicPass123!secure",
             role=User.Role.MECHANIC,
+            mechanic_approved=True,
         )
         self.other_mechanic = User.objects.create_user(
             username="other-mechanic",
@@ -269,7 +272,13 @@ class MarketplaceApiTests(APITestCase):
         )
 
     def test_shop_submission_requires_complete_profile_and_hides_it_until_approval(self):
-        self.client.force_authenticate(self.mechanic)
+        pending_mechanic = User.objects.create_user(
+            username="pending-shop-mechanic",
+            email="pending-shop-mechanic@example.com",
+            password="MechanicPass123!secure",
+            role=User.Role.MECHANIC,
+        )
+        self.client.force_authenticate(pending_mechanic)
         created = self.client.post(
             "/api/shops/",
             {
@@ -361,7 +370,7 @@ class MarketplaceApiTests(APITestCase):
                 )
                 self.assertEqual(self.client.get(f"/api/shops/{shop_id}/").status_code, 404)
 
-                self.client.force_authenticate(self.mechanic)
+                self.client.force_authenticate(pending_mechanic)
                 owner_list = self.client.get("/api/shops/?mine=true")
                 self.assertIn(
                     shop_id,
@@ -375,13 +384,25 @@ class MarketplaceApiTests(APITestCase):
                     },
                 )
 
-                RepairShop.objects.filter(pk=shop_id).update(
-                    publication_status=RepairShop.PublicationStatus.APPROVED
+                staff = User.objects.create_user(
+                    username="shop-account-approver",
+                    email="shop-account-approver@example.com",
+                    password="StaffPass123!secure",
+                    is_staff=True,
                 )
+                approved, published_count = approve_mechanic_account(
+                    pending_mechanic,
+                    staff,
+                )
+                self.assertTrue(approved)
+                self.assertEqual(published_count, 1)
+                pending_mechanic.refresh_from_db()
+                self.assertTrue(pending_mechanic.mechanic_approved)
+                self.assertIsNotNone(pending_mechanic.mechanic_documents_due_at)
                 self.client.force_authenticate(None)
                 self.assertEqual(self.client.get(f"/api/shops/{shop_id}/").status_code, 200)
 
-                self.client.force_authenticate(self.mechanic)
+                self.client.force_authenticate(pending_mechanic)
                 edited = self.client.patch(
                     f"/api/shops/{shop_id}/",
                     {"description": "Nouvelle description"},
@@ -390,10 +411,10 @@ class MarketplaceApiTests(APITestCase):
                 self.assertEqual(edited.status_code, 200, edited.data)
                 self.assertEqual(
                     edited.data["publication_status"],
-                    RepairShop.PublicationStatus.DRAFT,
+                    RepairShop.PublicationStatus.APPROVED,
                 )
                 self.client.force_authenticate(None)
-                self.assertEqual(self.client.get(f"/api/shops/{shop_id}/").status_code, 404)
+                self.assertEqual(self.client.get(f"/api/shops/{shop_id}/").status_code, 200)
 
     def test_shop_owner_can_edit_shop_but_other_mechanic_cannot(self):
         self.client.force_authenticate(self.mechanic)
@@ -408,7 +429,7 @@ class MarketplaceApiTests(APITestCase):
         self.assertEqual(updated.data["district"], "Zongo")
         self.assertEqual(
             updated.data["publication_status"],
-            RepairShop.PublicationStatus.DRAFT,
+            RepairShop.PublicationStatus.APPROVED,
         )
 
         self.client.force_authenticate(self.other_mechanic)
