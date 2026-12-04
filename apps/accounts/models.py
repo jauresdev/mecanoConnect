@@ -15,6 +15,9 @@ class PrivateDocumentStorage(FileSystemStorage):
     def deconstruct(self):
         return ("apps.accounts.models.PrivateDocumentStorage", (), {})
 
+    def url(self, name):
+        raise ValueError("Les justificatifs professionnels ne sont pas publics.")
+
 
 def verification_document_path(instance, filename):
     extension = filename.rsplit(".", 1)[-1].lower()
@@ -54,6 +57,22 @@ class User(AbstractUser):
         max_length=8,
         choices=VehicleScope.choices,
         blank=True
+    )
+
+    mechanic_approved = models.BooleanField("Compte mécanicien validé", default=False)
+    mechanic_approved_at = models.DateTimeField(
+        "Date de validation du compte", null=True, blank=True
+    )
+    mechanic_documents_due_at = models.DateTimeField(
+        "Date limite des justificatifs", null=True, blank=True
+    )
+    mechanic_approved_by = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="approved_mechanic_accounts",
+        verbose_name="Compte validé par",
     )
 
     def __str__(self):
@@ -174,3 +193,33 @@ class VerificationDecision(models.Model):
 
     def __str__(self):
         return f"{self.previous_status} → {self.new_status}"
+
+
+class PlatformActivity(models.Model):
+    actor = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="platform_activities",
+        verbose_name="Utilisateur",
+    )
+    action = models.CharField("Type d’action", max_length=80)
+    summary = models.CharField("Détail", max_length=500)
+    target_type = models.CharField("Élément concerné", max_length=60, blank=True)
+    target_id = models.CharField("Identifiant concerné", max_length=64, blank=True)
+    created_at = models.DateTimeField("Date de l’action", auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at", "-id")
+        indexes = [models.Index(fields=("created_at", "action"))]
+        verbose_name = "entrée du journal d’activité"
+        verbose_name_plural = "journal d’activité"
+
+    def __str__(self):
+        return f"{self.get_actor_display()} — {self.summary}"
+
+    def get_actor_display(self):
+        if self.actor is None:
+            return "Système"
+        return self.actor.get_full_name() or self.actor.username

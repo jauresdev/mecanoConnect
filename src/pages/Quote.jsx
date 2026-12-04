@@ -12,7 +12,7 @@ const CATEGORIES = [
   ["other", "Autre problème"],
 ];
 
-export default function Quote({ r, q, user }) {
+export default function Quote({ r, q, user, onLogout }) {
   const [st, setSt] = useState(1);
   const [vehicles, setVehicles] = useState([]);
   const [vehicleId, setVehicleId] = useState("");
@@ -35,12 +35,15 @@ export default function Quote({ r, q, user }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const compatibleTypes = r.vehicleTypes || [];
+  const compatibleTypes = (r.vehicleTypes || []).filter(
+    (type) => type.name === q.type
+  );
   const selectedVehicle = vehicles.find(
     (vehicle) => String(vehicle.id) === vehicleId
   );
 
   useEffect(() => {
+    if (user?.role !== "customer") return undefined;
     let active = true;
     apiList("/vehicles/")
       .then((items) => {
@@ -62,7 +65,7 @@ export default function Quote({ r, q, user }) {
     return () => {
       active = false;
     };
-  }, [r.apiId]);
+  }, [r.apiId, q.type, user?.role]);
 
   const createVehicle = async () => {
     setError("");
@@ -116,6 +119,27 @@ export default function Quote({ r, q, user }) {
       setBusy(false);
     }
   };
+
+  if (user?.role !== "customer") {
+    return (
+      <div className="card q">
+        <h2 style={{ marginTop: 0 }}>Demande réservée aux clients</h2>
+        <p className="mu">
+          {user?.role === "mechanic"
+            ? "Vous êtes connecté avec un compte mécanicien. Pour demander une réparation, déconnectez-vous puis utilisez un compte client distinct. Votre compte mécanicien restera inchangé."
+            : "Connectez-vous avec un compte client pour demander une réparation."}
+        </p>
+        <div className="acts">
+          {user?.role === "mechanic" && (
+            <button className="btn p" type="button" onClick={onLogout}>
+              Se déconnecter et continuer
+            </button>
+          )}
+          <a className="btn" href="#fiche">Retour à l’atelier</a>
+        </div>
+      </div>
+    );
+  }
 
   if (ok)
     return (

@@ -7,6 +7,8 @@ from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from apps.accounts.activity import record_platform_activity
+
 from .models import (
     Appointment,
     CustomerVehicle,
@@ -347,6 +349,13 @@ class ReviewSerializer(serializers.ModelSerializer):
         review = Review.objects.create(
             customer=self.context["request"].user, **validated_data
         )
+        record_platform_activity(
+            review.customer,
+            "review_created",
+            f"Un avis a été déposé pour l’atelier « {review.shop.name} ».",
+            "Avis client",
+            review.pk,
+        )
         return review
 
 
@@ -408,6 +417,8 @@ class RepairShopSerializer(serializers.ModelSerializer):
             "mobile_service",
             "opening_hours",
             "is_verified",
+            "publication_status",
+            "publication_review_note",
             "average_rating",
             "review_count",
             "created_at",
@@ -420,6 +431,8 @@ class RepairShopSerializer(serializers.ModelSerializer):
             "owner_profile_photo",
             "gallery",
             "is_verified",
+            "publication_status",
+            "publication_review_note",
             "average_rating",
             "review_count",
             "created_at",
@@ -494,6 +507,25 @@ class RepairShopSerializer(serializers.ModelSerializer):
             if request.user.role != User.Role.MECHANIC and not request.user.is_staff:
                 raise serializers.ValidationError(
                     "Seuls les comptes réparateur peuvent gérer un atelier."
+                )
+
+            latitude = attrs.get(
+                "latitude", self.instance.latitude if self.instance else None
+            )
+            longitude = attrs.get(
+                "longitude", self.instance.longitude if self.instance else None
+            )
+            if (latitude is None) != (longitude is None):
+                raise serializers.ValidationError(
+                    {"latitude": "Les coordonnées GPS doivent être renseignées ensemble."}
+                )
+            if latitude is not None and not (-90 <= latitude <= 90):
+                raise serializers.ValidationError(
+                    {"latitude": "La latitude doit être comprise entre -90 et 90."}
+                )
+            if longitude is not None and not (-180 <= longitude <= 180):
+                raise serializers.ValidationError(
+                    {"longitude": "La longitude doit être comprise entre -180 et 180."}
                 )
 
             vehicle_types = attrs.get(
@@ -663,6 +695,10 @@ class QuoteRequestSerializer(serializers.ModelSerializer):
             if not shop.is_active:
                 raise serializers.ValidationError(
                     {"shop": "Cet atelier n'accepte pas de demandes actuellement."}
+                )
+            if shop.publication_status != RepairShop.PublicationStatus.APPROVED:
+                raise serializers.ValidationError(
+                    {"shop": "Cet atelier n’est pas encore publié."}
                 )
             if shop.owner_id == request.user.id:
                 raise serializers.ValidationError(

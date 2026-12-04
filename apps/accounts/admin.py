@@ -1,30 +1,146 @@
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin
+from django.db.models import Exists, OuterRef
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
-from apps.marketplace.models import RepairShop
+from apps.marketplace.models import Notification
 
+from .activity import ACTIVITY_LABELS, activity_label, record_platform_activity
 from .models import (
+    PlatformActivity,
     ProfessionalVerification,
     User,
     VerificationDecision,
     VerificationDocument,
 )
+from .services import approve_mechanic_account, sync_professional_verification_badges
+
+
+class DocumentsDeadlineFilter(admin.SimpleListFilter):
+    title = "délai des justificatifs"
+    parameter_name = "documents_deadline"
+
+    def lookups(self, request, model_admin):
+        return (("overdue", "Échéance dépassée"),)
+
+    def queryset(self, request, queryset):
+        if self.value() != "overdue":
+            return queryset
+        has_documents = VerificationDocument.objects.filter(
+            verification__user=OuterRef("pk")
+        )
+        return queryset.annotate(
+            has_documents=Exists(has_documents)
+        ).filter(
+            mechanic_approved=True,
+            mechanic_documents_due_at__lt=timezone.now(),
+            has_documents=False,
+        )
+
+
+class ActivityActionFilter(admin.SimpleListFilter):
+    title = "type d’action"
+    parameter_name = "action"
+
+    def lookups(self, request, model_admin):
+        return tuple(ACTIVITY_LABELS.items())
+
+    def queryset(self, request, queryset):
+        if self.value():
+            return queryset.filter(action=self.value())
+        return queryset
 
 
 @admin.register(User)
 class CustomUserAdmin(UserAdmin):
-    fieldsets = UserAdmin.fieldsets + (
-        ("MécanoConnect", {"fields": ("phone", "role", "vehicle_scope", "profile_photo")}),
+    fieldsets = (
+        (None, {"fields": ("username", "email")}),
+        (
+            "Profil mécanicien",
+            {
+                "fields": (
+                    "first_name",
+                    "last_name",
+                    "phone",
+                    "role",
+                    "vehicle_scope",
+                    "profile_photo",
+                )
+            },
+        ),
+        (
+            "Validation du compte",
+            {
+                "fields": (
+                    "mechanic_approved",
+                    "mechanic_approved_at",
+                    "mechanic_documents_due_at",
+                    "mechanic_approved_by",
+                )
+            },
+        ),
     )
-    add_fieldsets = UserAdmin.add_fieldsets + (
-        ("MécanoConnect", {"fields": ("email", "phone", "role", "vehicle_scope")}),
+    list_display = (
+        "username",
+        "email",
+        "approval_status",
+        "mechanic_documents_due_at",
+        "account_status",
     )
-    list_display = ("username", "email", "role", "vehicle_scope", "is_staff", "is_active")
-    list_filter = ("role", "is_staff", "is_active")
+    list_filter = ("mechanic_approved", "is_active", DocumentsDeadlineFilter)
+    search_fields = ("username", "first_name", "last_name", "email", "phone")
+    readonly_fields = (
+        "username",
+        "email",
+        "first_name",
+        "last_name",
+        "phone",
+        "role",
+        "vehicle_scope",
+        "profile_photo",
+        "mechanic_approved",
+        "mechanic_approved_at",
+        "mechanic_documents_due_at",
+        "mechanic_approved_by",
+    )
+    actions = ("approve_selected_mechanics",)
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(role=User.Role.MECHANIC)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="Validation")
+    def approval_status(self, user):
+        return "Compte validé" if user.mechanic_approved else "À valider"
+
+    @admin.display(description="État du compte")
+    def account_status(self, user):
+        return "Actif" if user.is_active else "Désactivé"
+
+    @admin.action(description="Valider les comptes mécaniciens sélectionnés")
+    def approve_selected_mechanics(self, request, queryset):
+        approved_count = 0
+        published_count = 0
+        for user in queryset.order_by("pk"):
+            approved, published = approve_mechanic_account(user, request.user)
+            approved_count += int(approved)
+            published_count += published
+        self.message_user(
+            request,
+            (
+                f"{approved_count} compte(s) validé(s) et "
+                f"{published_count} atelier(s) publié(s)."
+            ),
+            messages.SUCCESS,
+        )
 
     def save_model(self, request, obj, form, change):
         was_active = (
@@ -33,14 +149,25 @@ class CustomUserAdmin(UserAdmin):
             else obj.is_active
         )
         super().save_model(request, obj, form, change)
+        if not change:
+            record_platform_activity(
+                request.user,
+                "account_created_by_admin",
+                f"Le compte « {obj.username} » a été créé depuis l’administration.",
+                "Compte",
+                obj.pk,
+            )
         if was_active != obj.is_active:
-            latest = obj.verification_submissions.first()
-            RepairShop.objects.filter(owner=obj).update(
-                is_verified=(
-                    obj.is_active
-                    and latest is not None
-                    and latest.status == ProfessionalVerification.Status.VERIFIED
-                )
+            sync_professional_verification_badges(obj)
+            record_platform_activity(
+                request.user,
+                "mechanic_account_activation_changed",
+                (
+                    f"Le compte « {obj.username} » a été "
+                    f"{'activé' if obj.is_active else 'désactivé'}."
+                ),
+                "Compte mécanicien",
+                obj.pk,
             )
 
 
@@ -129,12 +256,45 @@ class ProfessionalVerificationAdmin(admin.ModelAdmin):
                 reason=obj.rejection_reason,
                 actor=request.user,
             )
-            RepairShop.objects.filter(owner=obj.user).update(
-                is_verified=(
-                    obj.status == ProfessionalVerification.Status.VERIFIED
-                    and obj.user.is_active
-                )
+            sync_professional_verification_badges(obj.user)
+            record_platform_activity(
+                request.user,
+                "professional_verification_decided",
+                f"Le dossier professionnel de « {obj.user.username} » a été "
+                f"{obj.get_status_display().lower()}.",
+                "Dossier professionnel",
+                obj.pk,
             )
+            latest_verification_id = (
+                ProfessionalVerification.objects.filter(user=obj.user)
+                .values_list("pk", flat=True)
+                .first()
+            )
+            if latest_verification_id == obj.pk:
+                status_message = {
+                    ProfessionalVerification.Status.PENDING: (
+                        "Votre demande de vérification est en attente."
+                    ),
+                    ProfessionalVerification.Status.IN_REVIEW: (
+                        "Votre demande de vérification est en cours d’examen."
+                    ),
+                    ProfessionalVerification.Status.VERIFIED: (
+                        "Votre profil professionnel est maintenant vérifié."
+                    ),
+                    ProfessionalVerification.Status.REJECTED: (
+                        "Votre demande de vérification a été refusée."
+                    ),
+                }.get(obj.status, "Le statut de votre vérification a été mis à jour.")
+                if (
+                    obj.status == ProfessionalVerification.Status.REJECTED
+                    and obj.rejection_reason
+                ):
+                    status_message += f" Motif : {obj.rejection_reason}"
+                Notification.objects.create(
+                    recipient=obj.user,
+                    event=f"professional_verification_{obj.status}",
+                    message=status_message,
+                )
             self.message_user(
                 request,
                 "La décision de vérification a été enregistrée.",
@@ -142,6 +302,46 @@ class ProfessionalVerificationAdmin(admin.ModelAdmin):
             )
 
     def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(PlatformActivity)
+class PlatformActivityAdmin(admin.ModelAdmin):
+    list_display = (
+        "created_at",
+        "actor_display",
+        "action_display",
+        "summary",
+        "target_type",
+        "target_id",
+    )
+    list_filter = (ActivityActionFilter, "created_at")
+    search_fields = ("actor__username", "actor__email", "summary", "target_type", "target_id")
+    date_hierarchy = "created_at"
+    readonly_fields = (
+        "actor",
+        "action",
+        "summary",
+        "target_type",
+        "target_id",
+        "created_at",
+    )
+
+    @admin.display(description="Utilisateur")
+    def actor_display(self, activity):
+        return activity.get_actor_display()
+
+    @admin.display(description="Action")
+    def action_display(self, activity):
+        return activity_label(activity.action)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
         return False
 
     def has_delete_permission(self, request, obj=None):

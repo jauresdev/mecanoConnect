@@ -18,6 +18,7 @@ from rest_framework import (
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
 
+from apps.accounts.activity import record_platform_activity
 from apps.accounts.models import User
 
 from .models import (
@@ -116,8 +117,51 @@ class RepairShopViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = RepairShop.objects.filter(
-            is_active=True, owner__is_active=True
-        ).select_related("owner")
+            is_active=True,
+            owner__is_active=True,
+        )
+        if not self.request.user.is_staff:
+            owner_access = (
+                self.request.user.is_authenticated
+                and (
+                    self.action
+                    in {
+                        "retrieve",
+                        "update",
+                        "partial_update",
+                        "destroy",
+                        "submit",
+                        "photos",
+                    }
+                    or self.request.query_params.get("mine") == "true"
+                )
+            )
+            if owner_access:
+                owner_only_action = self.action in {
+                    "update",
+                    "partial_update",
+                    "destroy",
+                    "submit",
+                } or (
+                    self.action == "photos"
+                    and self.request.method not in permissions.SAFE_METHODS
+                )
+                if owner_only_action:
+                    queryset = queryset.filter(owner_id=self.request.user.id)
+                else:
+                    queryset = queryset.filter(
+                        Q(
+                            publication_status=RepairShop.PublicationStatus.APPROVED,
+                            owner__mechanic_approved=True,
+                        )
+                        | Q(owner_id=self.request.user.id)
+                    )
+            else:
+                queryset = queryset.filter(
+                    publication_status=RepairShop.PublicationStatus.APPROVED,
+                    owner__mechanic_approved=True,
+                )
+        queryset = queryset.select_related("owner", "publication_reviewed_by")
         queryset = queryset.prefetch_related("services", "vehicle_types", "gallery")
         queryset = queryset.annotate(
             average_rating=Avg("reviews__rating", filter=Q(reviews__is_approved=True)),
@@ -159,7 +203,14 @@ class RepairShopViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         if self.request.user.role != User.Role.MECHANIC and not self.request.user.is_staff:
             raise PermissionDenied("Un compte réparateur est requis pour créer un atelier.")
-        serializer.save(owner=self.request.user)
+        shop = serializer.save(owner=self.request.user)
+        record_platform_activity(
+            self.request.user,
+            "repair_shop_created",
+            f"L’atelier « {shop.name} » a été créé.",
+            "Atelier",
+            shop.pk,
+        )
 
     def perform_update(self, serializer):
         if (
@@ -167,7 +218,118 @@ class RepairShopViewSet(viewsets.ModelViewSet):
             and serializer.instance.owner_id != self.request.user.id
         ):
             raise PermissionDenied("Vous ne pouvez modifier que vos propres ateliers.")
-        serializer.save()
+        if self.request.user.is_staff:
+            shop = serializer.save()
+        else:
+            if (
+                self.request.user.mechanic_approved
+                and serializer.instance.publication_status
+                == RepairShop.PublicationStatus.APPROVED
+            ):
+                shop = serializer.save(
+                    publication_status=RepairShop.PublicationStatus.APPROVED,
+                    publication_review_note="",
+                )
+            else:
+                shop = serializer.save(
+                    publication_status=RepairShop.PublicationStatus.DRAFT,
+                    publication_review_note="",
+                    publication_reviewed_at=None,
+                    publication_reviewed_by=None,
+                )
+        record_platform_activity(
+            self.request.user,
+            "repair_shop_updated",
+            f"L’atelier « {shop.name} » a été modifié.",
+            "Atelier",
+            shop.pk,
+        )
+
+    @decorators.action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        shop = self.get_object()
+        if request.user.is_staff or shop.owner_id != request.user.id:
+            raise PermissionDenied("Seul le propriétaire peut soumettre cet atelier.")
+        if shop.publication_status == RepairShop.PublicationStatus.PENDING:
+            raise ValidationError(
+                {"status": "Cet atelier est déjà en attente de validation."}
+            )
+        if shop.publication_status == RepairShop.PublicationStatus.APPROVED:
+            raise ValidationError({"status": "Cet atelier est déjà publié."})
+
+        required_weekdays = {
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+        }
+        missing = []
+        if not shop.photo:
+            missing.append("photo")
+        if shop.latitude is None or shop.longitude is None:
+            missing.append("localisation Google Maps")
+        if set(shop.opening_hours) != required_weekdays:
+            missing.append("horaires pour chaque jour")
+        if not shop.vehicle_types.exists():
+            missing.append("véhicule pris en charge")
+        if not shop.services.exists():
+            missing.append("spécialité")
+        if missing:
+            raise ValidationError(
+                {"details": "Complétez avant l’envoi : " + ", ".join(missing) + "."}
+            )
+
+        automatically_publish = request.user.mechanic_approved
+        shop.publication_status = (
+            RepairShop.PublicationStatus.APPROVED
+            if automatically_publish
+            else RepairShop.PublicationStatus.PENDING
+        )
+        shop.publication_review_note = ""
+        shop.publication_reviewed_at = (
+            timezone.now() if automatically_publish else None
+        )
+        shop.publication_reviewed_by = (
+            request.user.mechanic_approved_by if automatically_publish else None
+        )
+        shop.save(
+            update_fields=(
+                "publication_status",
+                "publication_review_note",
+                "publication_reviewed_at",
+                "publication_reviewed_by",
+                "updated_at",
+            )
+        )
+        if automatically_publish:
+            Notification.objects.create(
+                recipient=request.user,
+                event="repair_shop_approved",
+                message=f"Votre atelier « {shop.name} » est publié automatiquement.",
+            )
+        record_platform_activity(
+            request.user,
+            (
+                "repair_shop_auto_published"
+                if automatically_publish
+                else "repair_shop_submitted"
+            ),
+            (
+                f"L’atelier « {shop.name} » a été publié automatiquement."
+                if automatically_publish
+                else f"L’atelier « {shop.name} » a été soumis en attente de validation du compte."
+            ),
+            "Atelier",
+            shop.pk,
+        )
+        return response.Response(
+            RepairShopSerializer(
+                shop, context=self.get_serializer_context()
+            ).data
+        )
 
     def perform_destroy(self, instance):
         if (
